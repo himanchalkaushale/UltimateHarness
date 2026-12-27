@@ -1,0 +1,9 @@
+{
+  "sha256": {
+    "src/ultimateharness/web/ultimateharness-logo.png": "0d5434b26f5e4d930ff2f151d3c2c432594e9a85a4629ebdffccda60ab8d8215",
+    "desktop/build/icon.png": "679b88c2e8e0201d857130074b9ea9d7e384f8d7d75acd0d451f3f3c795b643b",
+    "desktop/build/icon-mac.png": "471f6f2c1437f14d1e529bedceda60d26949ea4a6a88a49fc125c7f660be83ae"
+  },
+  "size": 1024,
+  "mac_tile": 824
+}
