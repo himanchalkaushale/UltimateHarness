@@ -306,36 +306,40 @@ def remember_efforts(api_base: Any, models: list[dict[str, Any]]) -> None:
                            {**cache, "provider_efforts": {**table, host: {**host_table, **published}}})
 
 
-def model_efforts(config: dict[str, Any], model: str | None = None, *,
-                  synced: dict[str, dict[str, str]] | None = None) -> list[str]:
-    """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
-    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say).
+def effort_levels(config: dict[str, Any], model: str | None = None, *,
+                  synced: dict[str, dict[str, str]] | None = None) -> list[str] | None:
+    """The levels the service publishes for *model*: None when unknown, [] when it cannot be set, else the levels.
     *synced* is synced_efforts() read beforehand."""
     name = str(model if model is not None else config.get("model") or "")
     cached = synced_efforts() if synced is None else synced
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     if found is None:
-        # Nothing published: a model the catalog knows does not reason gets no options rather than a guess.
+        # Nothing published: a model the catalog knows does not reason cannot be set; anything else is unknown.
         info = modelmetadata.lookup(name) or modelmetadata.lookup(base_model(name))
-        levels = [] if info.get("reasoning") is False else list(modelmetadata.DEFAULT_EFFORTS)
-    else:
-        levels = found
-    if supports_persistent({**config, "model": name}):
-        return [*levels, "persistent"]
-    return levels
+        return [] if info.get("reasoning") is False else None
+    return found
 
 
-def fit_effort(effort: Any, efforts: list[str]) -> Any:
-    """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
-    if not efforts or effort in efforts:
-        return effort
-    levels = modelmetadata.LEVELS
-    at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    # A long-running mode is never a nearby level of fixed effort.
-    choices = [e for e in efforts if e not in ("none", "persistent")]
-    if not choices:
-        return "none" if "none" in efforts else effort
-    return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
+def effort_plan(config: dict[str, Any], model: str | None = None, *,
+                synced: dict[str, dict[str, str]] | None = None) -> providers.EffortPlan:
+    """The one answer for the effort picker, the displayed effort and the request fields (providers.plan_effort)."""
+    name = str(model if model is not None else config.get("model") or "")
+    host = (urllib.parse.urlparse(str(config.get("api_base") or "")).hostname or "").lower()
+    levels = effort_levels(config, name, synced=synced)
+    explicit = config.get("reasoning_effort_explicit")
+    if explicit is None:      # an older config: a value other than the built-in default was chosen by someone
+        explicit = config.get("reasoning_effort") != DEFAULT_CONFIG["reasoning_effort"]
+    return providers.plan_effort(str(config.get("provider") or providers.RESPONSES), host, name,
+                                 config.get("reasoning_effort"), levels,
+                                 persistent_ok=supports_persistent({**config, "model": name}),
+                                 explicit=bool(explicit))
+
+
+def model_efforts(config: dict[str, Any], model: str | None = None, *,
+                  synced: dict[str, dict[str, str]] | None = None) -> list[str]:
+    """The reasoning efforts to offer for *model* (default: the config's) at the config's service: the options of
+    effort_plan (the levels the service publishes, [] when it cannot be set or has no mapping)."""
+    return effort_plan(config, model, synced=synced).options
 
 
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
@@ -355,14 +359,8 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
         changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
         if not routed and not changed.get("context_window"):
             changed["context_window"] = context_window(model)
-    effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
-    # A deliberate model switch can refit the effort. Reopening the same configuration must not
-    # silently downgrade Persistent if the connection no longer supports it.
-    if effort == "persistent" and model == config.get("model"):
-        return changed
-    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
-    if fitted != effort:
-        changed["reasoning_effort"] = fitted
+    # The wanted effort is kept as it is: what is sent is decided by effort_plan at request time, so switching to a
+    # model that takes fewer levels and back restores the wanted effort.
     return changed
 
 
@@ -801,10 +799,14 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
+    # Whether the effort is a choice of the person's or only the inherited default (no warning for a default).
+    config["reasoning_effort_explicit"] = bool(
+        "reasoning_effort" in (overrides or {}) or "reasoning_effort" in settings)
     if "context_window" not in config:              # setdefault would read the model catalogue to offer a value
         config["context_window"] = context_window(str(config["model"])) if config.get("model") else None
-    if config.get("reasoning_effort") != "persistent":
-        config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    # The wanted effort is kept as it is; effort_plan decides what is sent. The levels are recorded so a container
+    # (which has no models.json) can resolve the same plan.
+    config["effort_levels"] = effort_levels(config)
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config

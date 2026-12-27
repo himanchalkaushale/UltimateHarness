@@ -359,8 +359,7 @@ def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[
     if effort and not cfg.get("model_options"):
         cfg["reasoning_effort"] = effort
     cfg.update(session.model_changes(cfg, names[0]))
-    # Persistent, say, is one service's mode: what the session had becomes the nearest level this model takes.
-    cfg["reasoning_effort"] = session.fit_effort(cfg.get("reasoning_effort"), session.model_efforts(cfg, names[0]))
+    # The wanted effort is kept as it is; effort_plan decides what is sent for this model.
     keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
     return {k: cfg[k] for k in keys if cfg.get(k) is not None}, [k for k in keys if cfg.get(k) is None]
 

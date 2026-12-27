@@ -440,6 +440,7 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
+        plan = session.effort_plan(cfg, self.pending.get("model") or cfg.get("model"))
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -447,7 +448,9 @@ class Controller:
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
-                "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
+                "wanted_effort": cfg.get("reasoning_effort"),
+                "sent_effort": plan.sent, "effort_warning": plan.warning,
+                "efforts": plan.options,
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": display.models_scope(cfg),
@@ -582,6 +585,9 @@ class Controller:
                 self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "effort_warning":
+            self.emit({"type": "effort_warning", "message": data.get("message") or ""})
+            return
         if kind == "model_call":
             start = self._journal_size()
             with self.lock:
@@ -863,8 +869,6 @@ class Controller:
         pending, self.pending = self.pending, {}
         connection = pending.pop("connection", None)
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
-            if key == "reasoning_effort":
-                value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
             try:
                 self.configure(key, value, connection if key == "model" else None, between_turns=True)
             except ControlError as exc:
@@ -984,7 +988,8 @@ class Controller:
             finish_text()
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s, "snapshot_warning": self.snaps.disabled if gate.expired else None})
+                   "elapsed_s": elapsed_s, "snapshot_warning": self.snaps.disabled if gate.expired else None,
+                   "effort_warning": self.agent.meta.get("effort_warning")})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():
@@ -1406,6 +1411,8 @@ class Controller:
             self.move(connection, value)
             return
         changes: dict[str, Any] = {key: value}
+        if key == "reasoning_effort":
+            changes["reasoning_effort_explicit"] = True
         if key == "model":
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
