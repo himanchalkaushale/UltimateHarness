@@ -492,6 +492,10 @@ def logout(store: Store) -> bool:
     return revoked
 
 
+_NON_CHAT_TYPES = {"embedding", "embeddings", "decision", "image", "audio", "video", "rerank",
+                   "moderation", "tts", "stt", "transcription", "speech"}
+
+
 def list_models(token: str, api_base: str = RESOURCE, timeout: float = 5) -> list[dict[str, Any]]:
     """Models this credential may use, in the server's order. Plan sign-in returns {"models": [...]} with slug,
     display_name and visibility (show only "list"); an API key returns the standard {"data": [{"id": ...}]}.
@@ -504,6 +508,9 @@ def list_models(token: str, api_base: str = RESOURCE, timeout: float = 5) -> lis
     models = []
     for m in data.get("data") or []:
         if not isinstance(m, dict) or not m.get("id"):
+            continue
+        kind = m.get("type")
+        if isinstance(kind, str) and kind.lower() in _NON_CHAT_TYPES:
             continue
         entry: dict[str, Any] = {"slug": m.get("id"), "name": m.get("id")}
         reasoning = m.get("reasoning")

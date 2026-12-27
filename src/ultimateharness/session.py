@@ -314,7 +314,12 @@ def model_efforts(config: dict[str, Any], model: str | None = None, *,
     name = str(model if model is not None else config.get("model") or "")
     cached = synced_efforts() if synced is None else synced
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
-    levels = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    if found is None:
+        # Nothing published: a model the catalog knows does not reason gets no options rather than a guess.
+        info = modelmetadata.lookup(name) or modelmetadata.lookup(base_model(name))
+        levels = [] if info.get("reasoning") is False else list(modelmetadata.DEFAULT_EFFORTS)
+    else:
+        levels = found
     if supports_persistent({**config, "model": name}):
         return [*levels, "persistent"]
     return levels

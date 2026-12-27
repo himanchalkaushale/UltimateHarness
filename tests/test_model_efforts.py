@@ -216,3 +216,25 @@ def test_a_model_published_as_toggle_only_is_offered_none_and_high():
     cfg = {"api_base": "https://api.sarvam.ai/v2"}
     assert session.model_efforts(cfg, "qwen38-27b") == ["none", "high"]
     assert session.model_efforts(cfg, "glm5.3") == ["low", "high", "max"]
+
+
+def test_a_model_the_catalog_says_does_not_reason_gets_no_effort_options():
+    # sarvam-105b-conversations is reasoning: false in the catalog and publishes no levels: no options, not a guess.
+    cfg = {"api_base": "https://api.sarvam.ai/v2", "model": "sarvam-105b-conversations"}
+    assert session.model_efforts(cfg) == []
+    # a model nothing is known about still gets the generic list
+    assert session.model_efforts({"api_base": "https://gateway.example/v1", "model": "some-model"}) == \
+        list(ui.EFFORTS)
+
+
+def test_non_chat_models_are_not_offered_in_the_model_picker(monkeypatch):
+    listing = {"object": "list", "data": [
+        {"id": "deepseekv4.1-flash-1214", "type": "chat", "reasoning": {"efforts": ["none", "low", "high", "max"]}},
+        {"id": "clef", "type": "decision"},
+        {"id": "embeddinggemma-2", "type": "embedding"},
+        {"id": "plain-chat", "type": "chat"},
+        {"id": "no-type"},
+    ]}
+    monkeypatch.setattr(auth, "get_json", lambda url, token=None, timeout=5: listing)
+    assert [m["slug"] for m in auth.list_models("k", "https://api.sarvam.ai/v2")] == \
+        ["deepseekv4.1-flash-1214", "plain-chat", "no-type"]
