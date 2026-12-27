@@ -1247,7 +1247,10 @@ class Chat:
             messages = _chat_mark_anthropic_cache(messages)
         stream = bool(cfg.get("stream", True))
         body: dict[str, Any] = {"model": deployment(cfg["model"], cfg.get("accounts")), "messages": messages,
-                                "tools": self.tools(agent.tools), "stream": stream}
+                                "stream": stream}
+        tools = self.tools(agent.tools)
+        if tools:                                   # an empty tools array is rejected (e.g. Sarvam: omit the field)
+            body["tools"] = tools
         if stream and not getattr(agent, "_no_stream_options", False):
             body["stream_options"] = {"include_usage": True}
         if cfg.get("max_output_tokens"):
