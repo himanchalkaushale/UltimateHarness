@@ -429,22 +429,11 @@ function joinPath(root, relative) {
   const sep = windowsPath(root) && root.includes("\\") ? "\\" : "/";
   return root + (root.endsWith(sep) ? "" : sep) + relative.replaceAll("/", sep);
 }
-// "none" is thinking off; a model that only turns thinking on or off is offered ["none", "high"]: off and on.
-const effortName = (effort, offered) => (effort === "none" ? "Off"
+// "off"/"on" for a model that only turns thinking on or off; "none" is thinking off.
+const effortName = (effort, offered) => (effort === "none" || effort === "off" ? "Off"
+  : effort === "on" ? "On"
   : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
   : ({ xhigh: "Extra high" })[effort] || cap(effort));
-// The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
-// and thinking is never turned off in place of a level.
-const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
-function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
-  const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const choices = offered.filter((e) => e !== "none" && e !== "persistent");
-  if (!choices.length) return offered.includes("none") ? "none" : effort;
-  const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
-  return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
-    && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
-}
 
 const LIGHT_HORSE_LOGO = "ultimateharness-logo.png?v=5";
 const DARK_HORSE_LOGO = "ultimateharness-logo-dark.png?v=1";
@@ -2064,6 +2053,9 @@ function showEvent(ev) {
     case "stopping":
       setStopping(true);
       break;
+    case "effort_warning":
+      if (ev.message && !log.querySelector(".effort-warning")) add(el("div", "note effort-warning", ev.message));
+      break;
     case "retry":
       rollbackCall();
       retryState(ev);
@@ -2100,6 +2092,7 @@ function showEvent(ev) {
       if (!view.replaying) syncOutbox();
       settle(foldTurn);
       if (ev.snapshot_warning) add(el("div", "note", ev.snapshot_warning));
+      if (ev.effort_warning) add(el("div", "note effort-warning", ev.effort_warning));
       view.workDescription = "";
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
@@ -5307,8 +5300,6 @@ async function chooseModel(picked) {
   const before = effortNow();
   if (!view.session) {
     chooseNext("model", picked);
-    const fitted = fitEffort(before, effortsFor(picked));
-    if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
   } else if (picked !== modelNow() || view.state.pending?.model) {
     setState((await api(at("config"), { key: "model", value: picked })).state);
@@ -5333,8 +5324,6 @@ async function chooseConnectionModel(source, model) {
   if (pickerConnection() !== source.id) await loadOverview();
   if (pickerConnection() !== source.id || view.session) return;
   chooseNext("model", model, data.models_scope);   // a concurrent overview poll may have superseded this reload
-  const before = effortNow(), fitted = fitEffort(before, source.efforts?.[model] || effortsFor(model));
-  if (fitted !== before) chooseNext("reasoning_effort", fitted);
   toast(hasDefault ? `New conversations will use ${connection.name} with ${model}`
     : `Saved ${model} as ${connection.name}'s default; new conversations will use ${connection.name}`);
 }
@@ -5353,9 +5342,14 @@ async function setEffort(effort) {
 }
 function effortNow() {
   if (!view.state) return nextModel().reasoning_effort;
-  // The model may have changed since the effort was picked. Match the level applied when the turn ends.
+  // The wanted effort: what the user picked. The server decides what is sent (sent_effort) and warns if it differs.
   const pending = view.state.pending?.reasoning_effort;
-  return pending ? fitEffort(pending, view.state.efforts) : view.state.reasoning_effort;
+  return pending || view.state.wanted_effort || view.state.reasoning_effort;
+}
+// What the server actually sends for the current model (may be lower than the wanted effort, or omitted).
+function sentEffort() {
+  if (!view.state) return effortNow();
+  return view.state.sent_effort ?? effortNow();
 }
 // The efforts a model takes at this service. The server lists them for the open session's model, the default one
 // and every listed model; any other name (typed, or behind a gateway) is offered every level but "none".
@@ -5365,12 +5359,10 @@ function effortsFor(model) {
   if (!view.state && model === view.overview?.model && view.overview?.efforts) return view.overview.efforts;
   return view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
 }
-// Said, not done quietly: a model that does not take the effort set gets the nearest one it does.
+// Said, not done quietly: the server's effort warning for the model now in use.
 function effortChange(before, model) {
-  const after = effortNow(), offered = effortsFor(model);
-  if (!before || !after || after === before || !offered.length) return "";
-  return ` · reasoning effort ${effortName(before)} → ${effortName(after, offered)} (${model} takes `
-    + `${offered.map((e) => effortName(e, offered)).join(", ")})`;
+  const warning = view.state?.effort_warning;
+  return warning ? ` · ${warning}` : "";
 }
 
 function pickModelAndEffort() {

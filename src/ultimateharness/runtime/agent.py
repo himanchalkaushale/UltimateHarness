@@ -702,30 +702,9 @@ class SessionBusy(RuntimeError):
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
-def plan_signs(cfg: dict[str, Any]) -> bool:
-    """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
-    config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
-    the person's ChatGPT token. auth "chatgpt" asks for it outright."""
-    if str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
-        return False
-    mode = str(cfg.get("auth") or "auto")
-    if mode != "auto":
-        return mode == "chatgpt"
-    default = _providers.get(_providers.RESPONSES)
-    if str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base.rstrip("/"):
-        return False
-    env = cfg.get("api_key_env")
-    if env and env != default.api_key_env and _providers.api_key(str(env)):
-        return False
-    return _auth.Store().has_login()
-
-
-def supports_persistent(cfg: dict[str, Any]) -> bool:
-    # The model name alone does not establish hosted clock support on a gateway or a ChatGPT plan.
-    api = _providers.Responses
-    return ((cfg.get("provider") or api.name) == api.name and cfg.get("model") in api.PERSISTENT_MODELS
-            and not cfg.get("gateway") and str(cfg.get("api_base") or api.api_base).rstrip("/") == api.api_base
-            and (cfg.get("auth") or "auto") in ("auto", "api_key") and not plan_signs(cfg))
+# One source of truth for the effort rules: the providers module owns plan_signs and supports_persistent.
+plan_signs = _providers.plan_signs
+supports_persistent = _providers.supports_persistent
 
 
 def latest_deadline(items: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -757,6 +736,8 @@ class Agent:
         self._edit_tail: list[dict[str, Any]] = []  # current turn items outside the provisional edit
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
+        self._effort_warned: set[str] = set()   # effort warnings already shown this session
+        self._effort_plan: Any = None           # the plan the last request was built from
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
@@ -1249,6 +1230,7 @@ class Agent:
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
             raise
+        self._note_effort_warning()
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
@@ -1257,6 +1239,16 @@ class Agent:
             self.journal("reasoning", text=summary)
         self._pending_summaries = []
         return out
+
+    def _note_effort_warning(self) -> None:
+        """Show an effort warning once per session: recorded in meta and emitted to the interface."""
+        plan = self._effort_plan
+        warning = getattr(plan, "warning", None)
+        if not warning or warning in self._effort_warned:
+            return
+        self._effort_warned.add(warning)
+        self.meta["effort_warning"] = warning
+        self.observe("effort_warning", message=warning)
 
     def _send_request(self, token: str | None, kind: str) -> dict[str, Any]:
         limit = self._retry_limit("request_max_retries")
