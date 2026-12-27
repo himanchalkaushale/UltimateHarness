@@ -1,0 +1,9 @@
+{
+  "sha256": {
+    "src/ultimateharness/web/favicon.svg": "57e6492381f07820daea62c42cb26acc52a223adc0f51ec66327b017f5dff956",
+    "desktop/build/icon.png": "cd7f038cc2f6db3b355d725137be23242cb65647a528243e78ccd340c3850162",
+    "desktop/build/icon-mac.png": "314eed4eea4e3cd18d560f241e0c2d1599b6d004a8a938f60856d46e85daf629"
+  },
+  "size": 1024,
+  "mac_tile": 824
+}
