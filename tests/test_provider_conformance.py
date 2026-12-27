@@ -209,3 +209,16 @@ def test_deepseek_native_and_gateway_effort_protocols_are_unchanged(effort):
     body = providers.Chat().body(_dummy_agent(model, "https://openrouter.ai/api/v1", effort=effort))
     assert body["reasoning"] == {"effort": effort}
     assert "thinking" not in body and "reasoning_effort" not in body
+
+
+@pytest.mark.parametrize("effort,expected", [("max", "max"), ("high", "high"), ("low", "low"),
+                                             ("none", "none"), ("off", "none"), (None, None)])
+def test_sarvam_chat_effort_uses_reasoning_effort(effort, expected):
+    # api.sarvam.ai serves DeepSeek V4.1 Flash under its own model ids and takes the standard effort field.
+    agent = _dummy_agent("deepseekv4.1-flash-1214", "https://api.sarvam.ai/v2", effort=effort)
+    body = providers.Chat().body(agent)
+    if expected is None:
+        assert "reasoning_effort" not in body
+    else:
+        assert body["reasoning_effort"] == expected
+    assert "thinking" not in body

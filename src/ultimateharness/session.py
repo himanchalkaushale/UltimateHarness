@@ -13,6 +13,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
@@ -250,9 +251,59 @@ def sync_connection(data: dict[str, Any]) -> None:
 
 
 def synced_efforts() -> dict[str, dict[str, str]]:
-    """The levels a catalog sync stored. Reading them parses all of models.json, megabytes once the catalog is
-    synced: who asks about many models reads them once and hands them to model_efforts."""
-    return modelmetadata.clean_efforts(models_cache().get("efforts"))
+    """The levels the services publish: what a service said about its own models (its /models listing) over what
+    the shared catalog says. Reading them parses all of models.json, megabytes once the catalog is synced: who asks
+    about many models reads them once and hands them to model_efforts."""
+    cache = models_cache()
+    merged = modelmetadata.clean_efforts(cache.get("efforts"))
+    for host, models in modelmetadata.clean_efforts(cache.get("provider_efforts")).items():
+        merged[host] = {**merged.get(host, {}), **models}
+    return merged
+
+
+def _host_of(api_base: Any) -> str:
+    return (urllib.parse.urlparse(str(api_base or "")).hostname or "").lower()
+
+
+def _levels_of(m: Any) -> list[str] | None:
+    """The reasoning levels a service publishes for one model in its own /models listing, when it does."""
+    reasoning = m.get("reasoning") if isinstance(m, dict) else None
+    if isinstance(reasoning, dict) and isinstance(reasoning.get("efforts"), list):
+        return [v for v in reasoning["efforts"] if isinstance(v, str)]
+    return None
+
+
+def _published_efforts(models: list[dict[str, Any]]) -> dict[str, str]:
+    """{model: "none low high max"} from a service's own model list, keeping only levels Freehand can set.
+    A model whose only published level is "none" can be turned off but not set to a level: like the catalog's
+    toggle, it is offered "none high" (off, and on at the model's default)."""
+    found: dict[str, str] = {}
+    for m in models:
+        if not isinstance(m, dict) or not isinstance(m.get("slug"), str):
+            continue
+        levels = m.get("efforts")
+        if isinstance(levels, list):
+            known = {v for v in levels if v in modelmetadata.LEVELS}
+            if known == {"none"}:
+                known.add("high")
+            text = " ".join(v for v in modelmetadata.LEVELS if v in known)
+            if text:
+                found[m["slug"]] = text
+    return found
+
+
+def remember_efforts(api_base: Any, models: list[dict[str, Any]]) -> None:
+    """Keep the reasoning levels a service publishes for its own models, so the effort picker offers what the
+    service says the model takes rather than a generic list. A service's own list wins over the shared catalog."""
+    host, published = _host_of(api_base), _published_efforts(models)
+    if not host or not published:
+        return
+    with _settings_lock():
+        cache = models_cache()
+        table = cache.get("provider_efforts") if isinstance(cache.get("provider_efforts"), dict) else {}
+        host_table = table.get(host) if isinstance(table.get(host), dict) else {}
+        _atomic_write_json(auth.home() / "models.json",
+                           {**cache, "provider_efforts": {**table, host: {**host_table, **published}}})
 
 
 def model_efforts(config: dict[str, Any], model: str | None = None, *,
@@ -536,7 +587,8 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
         models = data.get("models") or [
             {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
              "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
-                                or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length"))}
+                                or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length")),
+             "efforts": _levels_of(m)}
             for m in data.get("data") or [] if isinstance(m, dict)
         ]
     with _settings_lock():
@@ -550,9 +602,14 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                                                        "input_modalities") if m.get(k) is not None}}
             known[m["slug"]] = merged
         cache = {"fetched": time.time(), "models": known}
-        for key in ("efforts", "catalog_synced", "catalog_tried"):   # of the catalog, not of a service's list
+        for key in ("efforts", "catalog_synced", "catalog_tried", "provider_efforts"):
             if previous.get(key):
                 cache[key] = previous[key]
+        published, host = _published_efforts(models), _host_of(api_base)
+        if published and host:
+            table = cache.get("provider_efforts") if isinstance(cache.get("provider_efforts"), dict) else {}
+            host_table = table.get(host) if isinstance(table.get(host), dict) else {}
+            cache["provider_efforts"] = {**table, host: {**host_table, **published}}
         _atomic_write_json(auth.home() / "models.json", cache)
     return models
 

@@ -165,3 +165,54 @@ def test_mistral_medium_35_defaults_fit_without_changing_other_services(tmp_path
     assert cfg["reasoning_effort"] == "none"
     assert session.model_efforts({**cfg, "api_base": "https://gateway.example/v1"}) == list(ui.EFFORTS)
     assert session.model_efforts({**cfg, "api_base": "https://api.cortecs.ai/v1"}) == []
+
+
+def test_a_service_that_publishes_its_models_efforts_has_them_offered(monkeypatch):
+    # Sarvam's /v2/models lists each model's reasoning.efforts; the picker offers what the service says.
+    listing = {"object": "list", "data": [
+        {"id": "deepseekv4.1-flash-1214", "reasoning": {"efforts": ["none", "low", "high", "max"]}},
+        {"id": "kimi-k3.1-pro", "reasoning": {"efforts": ["low", "medium", "high", "max"]}},
+        {"id": "plain-model"},
+    ]}
+    monkeypatch.setattr(auth, "get_json", lambda url, token=None, timeout=5: listing)
+    listed = auth.list_models("k", "https://api.sarvam.ai/v2")
+    assert listed[0]["efforts"] == ["none", "low", "high", "max"]
+    assert listed[1]["efforts"] == ["low", "medium", "high", "max"]
+    assert "efforts" not in listed[2]
+    session.remember_efforts("https://api.sarvam.ai/v2", listed)
+    cfg = {"api_base": "https://api.sarvam.ai/v2", "model": "deepseekv4.1-flash-1214"}
+    assert session.model_efforts(cfg) == ["none", "low", "high", "max"]
+    assert session.model_efforts(cfg, "kimi-k3.1-pro") == ["low", "medium", "high", "max"]
+
+
+def test_published_efforts_win_over_the_catalog_and_keep_only_settable_levels(monkeypatch):
+    session.remember_efforts("https://api.sarvam.ai/v2", [
+        {"slug": "deepseekv4.1-flash-1214", "efforts": ["none", "low", "high", "max"]},
+        {"slug": "odd", "efforts": ["bogus", "high"]},
+    ])
+    cfg = {"api_base": "https://api.sarvam.ai/v2", "model": "deepseekv4.1-flash-1214"}
+    assert session.model_efforts(cfg) == ["none", "low", "high", "max"]
+    assert session.model_efforts(cfg, "odd") == ["high"]          # an unknown level is dropped, not offered
+    # another host is untouched: the catalog still answers for it
+    assert session.model_efforts({"api_base": "https://api.moonshot.ai/v1", "model": "kimi-k3.1-pro"}) == \
+        ["low", "high", "max"]
+
+
+def test_model_discovery_remembers_the_levels_the_service_publishes(monkeypatch):
+    monkeypatch.setattr(auth, "list_models", lambda token, base: [
+        {"slug": "deepseekv4.1-flash-1214", "name": "deepseekv4.1-flash-1214",
+         "efforts": ["none", "low", "high", "max"]}])
+    cfg = {"provider": "openai-chat", "api_base": "https://api.sarvam.ai/v2", "model": "deepseekv4.1-flash-1214"}
+    assert ui._fetch_models(cfg) == ["deepseekv4.1-flash-1214"]
+    assert session.model_efforts(cfg) == ["none", "low", "high", "max"]
+
+
+def test_a_model_published_as_toggle_only_is_offered_none_and_high():
+    # Sarvam publishes qwen38-27b with efforts ["none"]: it can be turned off, not set to a level.
+    session.remember_efforts("https://api.sarvam.ai/v2", [
+        {"slug": "qwen38-27b", "efforts": ["none"]},
+        {"slug": "glm5.3", "efforts": ["low", "high", "max"]},
+    ])
+    cfg = {"api_base": "https://api.sarvam.ai/v2"}
+    assert session.model_efforts(cfg, "qwen38-27b") == ["none", "high"]
+    assert session.model_efforts(cfg, "glm5.3") == ["low", "high", "max"]

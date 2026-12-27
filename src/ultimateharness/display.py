@@ -444,8 +444,9 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         return [m["slug"] for m in result["models"]]
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
-        return [m["slug"] for m in auth.list_models(providers.request_key(str(gw.get("api_key_env") or "")),
-                                                    str(gw["api_base"]))]
+        listed = auth.list_models(providers.request_key(str(gw.get("api_key_env") or "")), str(gw["api_base"]))
+        session.remember_efforts(gw["api_base"], listed)
+        return [m["slug"] for m in listed]
     if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
                                             "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
@@ -463,7 +464,11 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
                                                 f"(or set ${cfg.get('api_key_env')}).")
         return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
-    return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
+    if not can_list:
+        return []
+    listed = auth.list_models(key, cfg["api_base"])
+    session.remember_efforts(cfg["api_base"], listed)      # the levels the service publishes for its own models
+    return [m["slug"] for m in listed]
 
 
 def discard(d: Path) -> None:

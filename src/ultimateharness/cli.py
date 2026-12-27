@@ -421,6 +421,7 @@ def cmd_models(args: argparse.Namespace) -> int:
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
                 models = auth.list_models(key, base)
+                session.remember_efforts(base, models)      # the levels the service publishes for its own models
     except Exception as exc:  # noqa: BLE001  (a sign-in problem, the network, a service without a model list)
         _, message = connections.discovery_error(exc)
         print(message, file=sys.stderr)
