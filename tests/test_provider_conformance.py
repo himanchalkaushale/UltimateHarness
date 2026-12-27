@@ -222,3 +222,114 @@ def test_sarvam_chat_effort_uses_reasoning_effort(effort, expected):
     else:
         assert body["reasoning_effort"] == expected
     assert "thinking" not in body
+
+
+# ---- plan_effort: the single source of truth for picker, display and request fields ----
+
+def _plan(provider, host, model, wanted, levels, **kw):
+    return providers.plan_effort(provider, host, model, wanted, levels, **kw)
+
+
+def test_plan_effort_sarvam_max_sends_reasoning_effort_max():
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "max",
+                 ["none", "low", "high", "max"])
+    assert plan.sent == "max" and plan.fields == {"reasoning_effort": "max"} and plan.warning is None
+    body = providers.Chat().body(_dummy_agent("deepseekv4.1-flash-1214", "https://api.sarvam.ai/v2", effort="max"))
+    assert body["reasoning_effort"] == "max"
+
+
+def test_plan_effort_unsupported_level_goes_down_never_up():
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "medium",
+                 ["none", "low", "high", "max"])
+    assert plan.sent == "low" and plan.fields == {"reasoning_effort": "low"}
+    assert plan.warning and "medium" in plan.warning and "low" in plan.warning
+
+
+def test_plan_effort_no_usable_lower_level_omits_the_field_and_warns():
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "low", ["high", "max"])
+    assert plan.sent is None and plan.fields == {} and plan.warning
+    # never turn an enabled level into "none": only "none" is below, so the field is omitted
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "low", ["none", "max"])
+    assert plan.sent is None and plan.fields == {} and plan.warning
+
+
+def test_plan_effort_unmapped_host_omits_the_field_and_warns_with_effort_model_host():
+    plan = _plan(providers.CHAT, "gateway.example", "some-model", "high", ["low", "high", "max"])
+    assert plan.options == [] and plan.sent is None and plan.fields == {}
+    assert plan.warning and "high" in plan.warning and "some-model" in plan.warning and "gateway.example" in plan.warning
+
+
+def test_plan_effort_no_effort_set_sends_no_field_and_no_warning():
+    for provider, host, model in [(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214"),
+                                  (providers.RESPONSES, "api.openai.com", "gpt-5.6-sol"),
+                                  (providers.ANTHROPIC, "api.anthropic.com", "claude-opus-5-5")]:
+        plan = _plan(provider, host, model, None, ["low", "high", "max"])
+        assert plan.sent is None and plan.fields == {} and plan.warning is None
+    # Responses and Anthropic no longer invent "medium"
+    body = providers.Responses().body(_dummy_agent("gpt-5.6-sol", "https://api.openai.com/v1", effort=None), False)
+    assert "reasoning" not in body
+    params = providers.Anthropic().params(_dummy_agent("claude-opus-5-5", "https://api.anthropic.com", effort=None))
+    assert "output_config" not in params and "thinking" not in params
+
+
+def test_plan_effort_toggle_only_model_off_on_and_saved_high():
+    levels = ["none", "high"]
+    off = _plan(providers.CHAT, "api.sarvam.ai", "qwen38-27b", "off", levels)
+    assert off.options == ["off", "on"] and off.sent == "off" and off.fields == {"reasoning_effort": "none"}
+    on = _plan(providers.CHAT, "api.sarvam.ai", "qwen38-27b", "on", levels)
+    assert on.sent == "on" and on.fields == {} and on.warning is None
+    # a saved "high" loads as "on"
+    saved = _plan(providers.CHAT, "api.sarvam.ai", "qwen38-27b", "high", levels)
+    assert saved.sent == "on" and saved.fields == {} and saved.warning is None
+
+
+def test_plan_effort_non_reasoning_model_has_no_options_and_no_field():
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "sarvam-105b-conversations", "high", [])
+    assert plan.options == [] and plan.sent is None and plan.fields == {}
+    # "none" on a non-reasoning model is not a warning
+    assert _plan(providers.CHAT, "api.sarvam.ai", "sarvam-105b-conversations", "none", []).warning is None
+
+
+def test_plan_effort_unknown_effort_string_is_omitted_and_warned():
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "turbo",
+                 ["none", "low", "high", "max"])
+    assert plan.sent is None and plan.fields == {} and plan.warning and "turbo" in plan.warning
+
+
+def test_plan_effort_unknown_levels_pass_an_explicit_choice_through_unverified():
+    # a host with a mapping but no published levels: the explicit choice goes through, marked unverified
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "high", None)
+    assert plan.sent == "high" and plan.fields == {"reasoning_effort": "high"} and plan.unverified is True
+    assert plan.options == list(providers._DEFAULT_LEVELS)
+    # a host with no mapping at all: no options, no field, a warning (rule 3)
+    unmapped = _plan(providers.CHAT, "gateway.example", "deepseekv4.1-flash-1214", "high", None)
+    assert unmapped.options == [] and unmapped.sent is None and unmapped.fields == {} and unmapped.warning
+
+
+def test_plan_effort_persistent_is_gated_and_warned_when_unsupported():
+    ok = _plan(providers.RESPONSES, "api.openai.com", "gpt-6.3-astra", "persistent", ["low", "high"], persistent_ok=True)
+    assert ok.sent == "persistent" and ok.fields == {} and ok.warning is None
+    bad = _plan(providers.RESPONSES, "api.openai.com", "gpt-6.3-astra", "persistent", ["low", "high"], persistent_ok=False)
+    assert bad.sent is None and bad.fields == {} and bad.warning and "persistent" in bad.warning
+
+
+def test_plan_effort_default_effort_does_not_warn():
+    plan = _plan(providers.CHAT, "api.sarvam.ai", "deepseekv4.1-flash-1214", "medium",
+                 ["none", "low", "high", "max"], explicit=False)
+    assert plan.sent == "low" and plan.warning is None
+
+
+def test_plan_effort_off_never_sends_thinking_enabled():
+    # GLM-5.3+ always thinks: off cannot be sent, so the field is omitted and warned, never thinking enabled
+    plan = _plan(providers.CHAT, "api.z.ai", "glm-5.3", "off", ["low", "high", "max"])
+    assert plan.sent is None and plan.fields == {} and plan.warning
+    # kimi-k3: off is not sent either
+    plan = _plan(providers.CHAT, "api.moonshot.ai", "kimi-k3.1-pro", "off", ["low", "high", "max"])
+    assert plan.sent is None and plan.fields == {} and plan.warning
+
+
+def test_plan_effort_merge_keeps_other_nested_keys():
+    body = {"reasoning": {"summary": "auto", "effort": "low"}, "output_config": {"format": "json"}}
+    providers._merge_fields(body, {"reasoning": {"effort": "high"}, "output_config": {"effort": "high"}})
+    assert body == {"reasoning": {"summary": "auto", "effort": "high"},
+                    "output_config": {"format": "json", "effort": "high"}}

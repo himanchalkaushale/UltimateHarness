@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -349,22 +350,26 @@ class Responses:
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
-        effort = cfg.get("reasoning_effort") or "medium"
-        persistent = effort == "persistent"
+        host = (urllib.parse.urlparse(str(cfg.get("api_base") or self.api_base)).hostname or "").lower()
+        effort_plan = plan_effort(RESPONSES, host, cfg.get("model"), cfg.get("reasoning_effort"),
+                                  cfg.get("effort_levels"), persistent_ok=supports_persistent(cfg))
+        agent._effort_plan = effort_plan
+        persistent = effort_plan.sent == "persistent"
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(imagefiles.outgoing(agent, self.name))
                  if persistent or it.get("type") not in self.TIMING]
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
-            "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if effort_plan.fields:
+            _merge_fields(body, effort_plan.fields)
         if persistent:
             # A separate summary request must not start its own clock. The task replays its original cutoff.
             if getattr(agent, "_compacting", False):
-                body.pop("reasoning")
+                body.pop("reasoning", None)
             else:
                 body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
                 body["tools"] = [*agent.tools, {"type": "clock"}]
@@ -770,75 +775,269 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
     return interleaved or "openrouter.ai" in host, fill_empty
 
 
-def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
-    """Use the provider's field names without changing effort levels. `request_extra` overrides these fields."""
-    if not effort:
-        return {}
-    eff = str(effort)
-    off = eff in ("none", "off")
+_LEVEL_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
+_DEFAULT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class EffortPlan:
+    """One answer for the effort picker, the displayed effort and the request fields."""
+    options: list[str]
+    sent: str | None
+    fields: dict[str, Any]
+    warning: str | None
+    unverified: bool = False
+
+
+def _chat_effort_fields(effort: str, host: str, slug: str,
+                        model: str) -> tuple[dict[str, Any], str | None, str | None] | None:
+    """(fields, applied, warning) for one effort on a Chat Completions host; None when the host/model has no mapping.
+    `effort` is a level, or "off"/"on" for a model that only turns thinking on or off."""
+    off = effort in ("none", "off")
+    on = effort == "on"
     if "openrouter.ai" in host:
-        return {"reasoning": {"effort": "none" if off else eff}}
+        if on:
+            return {}, "on", None
+        return {"reasoning": {"effort": "none" if off else effort}}, ("none" if off else effort), None
     if host.endswith("sarvam.ai"):
-        # Sarvam's OpenAI-compatible endpoint takes the standard effort field; "none" turns thinking off.
-        return {"reasoning_effort": "none" if off else eff}
+        if on:
+            return {}, "on", None
+        return {"reasoning_effort": "none" if off else effort}, ("none" if off else effort), None
     if host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"):
         # Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
-        return {"reasoning_effort": "none" if off else eff}
+        if on:
+            return {}, "on", None
+        return {"reasoning_effort": "none" if off else effort}, ("none" if off else effort), None
     if host.endswith("deepseek.com") or slug.startswith(("deepseek-reasoner", "deepseek-v3.2", "deepseek-v4")):
         if off:
-            return {"thinking": {"type": "disabled"}}
+            return {"thinking": {"type": "disabled"}}, "none", None
+        if on:
+            return {"thinking": {"type": "enabled"}}, "on", None
         out: dict[str, Any] = {"thinking": {"type": "enabled"}}
         if slug.startswith(("deepseek-v4", "deepseek-flash")):
-            out["reasoning_effort"] = eff
-        return out
+            out["reasoning_effort"] = effort
+            return out, effort, None
+        return out, None, f"the level {effort!r} is not sent to {model}: it only takes thinking on or off"
     if host.endswith(("moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com")) or slug.startswith(("kimi-k2", "kimi-k3")):
         if slug.startswith("kimi-k3"):
-            return {} if off else {"reasoning_effort": eff}
+            if off:
+                return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+            if on:
+                return {}, "on", None
+            return {"reasoning_effort": effort}, effort, None
         if slug.startswith("kimi-k2.7"):
-            return {"thinking": {"type": "enabled"}}
+            if on:
+                return {"thinking": {"type": "enabled"}}, "on", None
+            return {"thinking": {"type": "enabled"}}, None, f"the level {effort!r} is not sent to {model}: it only takes thinking on or off"
         if slug.startswith(("kimi-k2.5", "kimi-k2.6")):
-            return {"thinking": {"type": "disabled" if off else "enabled"}}
-        return {}
+            return {"thinking": {"type": "disabled" if off else "enabled"}}, ("none" if off else "on"), None
+        return {}, None, f"no effort field for {model}"
     if host.endswith(("bigmodel.cn", "z.ai")) or slug.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5")):
         if re.match(r"glm-(?:5\.[3-9]|[6-9])", slug):     # GLM-5.3 and later always think; disabled -> error
-            return {"thinking": {"type": "enabled"}} if off else {"thinking": {"type": "enabled"},
-                                                                  "reasoning_effort": eff}
+            if off:
+                return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+            if on:
+                return {"thinking": {"type": "enabled"}}, "on", None
+            return {"thinking": {"type": "enabled"}, "reasoning_effort": effort}, effort, None
         if slug.startswith("glm-5.2") and not off:
-            return {"thinking": {"type": "enabled"}, "reasoning_effort": eff}
-        return {"thinking": {"type": "disabled" if off else "enabled"}}
+            if on:
+                return {"thinking": {"type": "enabled"}}, "on", None
+            return {"thinking": {"type": "enabled"}, "reasoning_effort": effort}, effort, None
+        return {"thinking": {"type": "disabled" if off else "enabled"}}, ("none" if off else "on"), None
     if slug == "minimax-m4" and host in ("api.minimax.io", "api.minimax.cn", "api.minimaxi.com"):
         # M4 always reasons adaptively; off/none are not valid effort values.
-        return {"reasoning_effort": eff} if eff in ("low", "medium", "high", "xhigh", "max") else {}
+        if off:
+            return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+        if on:
+            return {}, "on", None
+        return {"reasoning_effort": effort}, effort, None
     if host.endswith(("minimax.io", "minimax.cn", "minimaxi.com")) or slug.startswith(("minimax-m2", "minimax-m3")):
         if slug.startswith("minimax-m3.1"):                # always thinks, low to max; disabled/none -> 400
-            return {} if off else {"reasoning_effort": eff}
+            if off:
+                return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+            if on:
+                return {}, "on", None
+            return {"reasoning_effort": effort}, effort, None
         if slug.startswith("minimax-m3"):
-            return {"thinking": {"type": "disabled" if off else "adaptive"}}
-        return {}                                              # MiniMax-M2.x always thinks
+            return {"thinking": {"type": "disabled" if off else "adaptive"}}, ("none" if off else "on"), None
+        return {}, None, f"no effort field for {model}"     # MiniMax-M2.x always thinks
     if host.endswith(("aliyuncs.com", "qwencloud.com")):
         if off:
-            return {"enable_thinking": False}
+            return {"enable_thinking": False}, "none", None
+        if on:
+            return {"enable_thinking": True}, "on", None
         qwen_out: dict[str, Any] = {"enable_thinking": True}
         if slug.startswith(("qwen3.8", "qwen4")):
-            qwen_out["reasoning_effort"] = eff
-        return qwen_out
+            qwen_out["reasoning_effort"] = effort
+            return qwen_out, effort, None
+        return qwen_out, None, f"the level {effort!r} is not sent to {model}: it only takes thinking on or off"
     if host.endswith("mistral.ai") or slug.startswith(("mistral-large-4", "mistral-medium-26", "mistral-medium-3")):
         if slug.startswith("mistral-large-4"):
-            return {} if off else {"reasoning_effort": eff}
+            if off:
+                return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+            if on:
+                return {}, "on", None
+            return {"reasoning_effort": effort}, effort, None
         if slug.startswith(("mistral-medium-26", "mistral-medium-3")):
-            return {"reasoning_effort": "none" if off else eff}
-        return {}
+            if on:
+                return {"reasoning_effort": "high"}, "on", None
+            return {"reasoning_effort": "none" if off else effort}, ("none" if off else effort), None
+        return {}, None, f"no effort field for {model}"
     if host.endswith("groq.com") and slug.startswith(("gpt-oss", "qwen3")):
         if off:
-            return {"reasoning_effort": "none"} if slug.startswith("qwen3") else {}
-        return {"reasoning_effort": eff}
+            if slug.startswith("qwen3"):
+                return {"reasoning_effort": "none"}, "none", None
+            return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+        if on:
+            return {}, "on", None
+        return {"reasoning_effort": effort}, effort, None
     if ("generativelanguage.googleapis.com" in host or slug.startswith(("gemini-2.5", "gemini-3", "gemini-4",
                                                                          "o1", "o3", "o4", "gpt-5", "gpt-6",
                                                                          "grok-3-mini", "grok-4", "qwen3", "qwen4"))):
         if off and "generativelanguage.googleapis.com" in host:
-            return {}
-        return {"reasoning_effort": eff}
-    return {}
+            return {}, "none", f"thinking cannot be turned off for {model}; the field was omitted"
+        if on:
+            return {}, "on", None
+        return {"reasoning_effort": effort}, effort, None
+    return None
+
+
+def _responses_effort_fields(effort: str, host: str, slug: str,
+                             model: str) -> tuple[dict[str, Any], str | None, str | None]:
+    if effort == "on":
+        return {}, "on", None
+    value = "none" if effort == "off" else effort
+    return {"reasoning": {"effort": value}}, value, None
+
+
+def _anthropic_effort_fields(effort: str, host: str, slug: str,
+                             model: str) -> tuple[dict[str, Any], str | None, str | None]:
+    old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
+    if effort in ("none", "off"):
+        return {"thinking": {"type": "disabled"}}, "none", None
+    if old:
+        return {}, None, f"the level {effort!r} is not sent to {model}: it has no adaptive thinking"
+    if effort == "on":
+        return {"thinking": {"type": "adaptive"}}, "on", None
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}, effort, None
+
+
+def _copilot_effort_fields(effort: str, host: str, slug: str,
+                           model: str) -> tuple[dict[str, Any], str | None, str | None]:
+    if effort == "on":
+        return {}, "on", None
+    value = "none" if effort == "off" else effort
+    return {"effort": value}, value, None
+
+
+def plan_signs(cfg: dict[str, Any]) -> bool:
+    """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
+    config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
+    the person's ChatGPT token. auth "chatgpt" asks for it outright."""
+    if str(cfg.get("provider") or RESPONSES) != RESPONSES:
+        return False
+    mode = str(cfg.get("auth") or "auto")
+    if mode != "auto":
+        return mode == "chatgpt"
+    default = get(RESPONSES)
+    if str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base.rstrip("/"):
+        return False
+    env = cfg.get("api_key_env")
+    if env and env != default.api_key_env and api_key(str(env)):
+        return False
+    return _auth.Store().has_login()
+
+
+def supports_persistent(cfg: dict[str, Any]) -> bool:
+    """Whether this config can use the Responses API's persistent reasoning mode."""
+    api = Responses
+    return ((cfg.get("provider") or api.name) == api.name and cfg.get("model") in api.PERSISTENT_MODELS
+            and not cfg.get("gateway") and str(cfg.get("api_base") or api.api_base).rstrip("/") == api.api_base
+            and (cfg.get("auth") or "auto") in ("auto", "api_key") and not plan_signs(cfg))
+
+
+def _effort_formatter(provider: str, host: str, slug: str):
+    if provider == CHAT:
+        return _chat_effort_fields
+    if provider == RESPONSES:
+        return _responses_effort_fields
+    if provider == ANTHROPIC:
+        return _anthropic_effort_fields
+    if provider == COPILOT:
+        return _copilot_effort_fields
+    return None
+
+
+def _merge_fields(body: dict[str, Any], fields: dict[str, Any]) -> None:
+    """Merge *fields* into *body*, keeping other keys inside a nested object (reasoning, output_config)."""
+    for key, value in fields.items():
+        if isinstance(value, dict) and isinstance(body.get(key), dict):
+            _merge_fields(body[key], value)
+        else:
+            body[key] = value
+
+
+def plan_effort(provider: str, host: str, model: Any, wanted: Any, levels: list[str] | None, *,
+                persistent_ok: bool = False, explicit: bool = True) -> EffortPlan:
+    """The single source of truth for the effort picker, the displayed effort and the request fields.
+
+    `levels` is what the model publishes: None when unknown, [] when it cannot be set, else the ordered levels.
+    The host code only decides the field format; the model data decides which levels exist."""
+    name = str(model or "")
+    slug = name.lower().rsplit("/", 1)[-1].split("@", 1)[0]
+    fmt = _effort_formatter(provider, host, slug)
+    mapped = fmt is not None and fmt("high", host, slug, name) is not None
+    toggle = levels == ["none", "high"]
+    if not mapped:
+        options: list[str] = []
+    elif toggle:
+        options = ["off", "on"]
+    elif levels is None:
+        options = list(_DEFAULT_LEVELS)
+    else:
+        options = list(levels)
+    unverified = mapped and levels is None and not toggle
+
+    if wanted in (None, ""):
+        return EffortPlan(options, None, {}, None, unverified)
+    w = str(wanted)
+    if levels == [] and w in ("none", "off"):
+        # a non-reasoning model with thinking off: nothing to warn about
+        return EffortPlan(options, None, {}, None, unverified)
+    if w == "persistent":
+        if persistent_ok:
+            return EffortPlan(options, "persistent", {}, None, unverified)
+        return EffortPlan(options, None, {}, "persistent reasoning is not supported by this model; not sent"
+                          if explicit else None, unverified)
+    if not mapped:
+        return EffortPlan(options, None, {},
+                          f"reasoning effort {w!r} was not sent: no effort mapping for {name} on {host}"
+                          if explicit else None, unverified)
+    if toggle:
+        target = "off" if w in ("off", "none") else "on"
+        fields, applied, warning = fmt(target, host, slug, name)
+        return EffortPlan(options, target, fields, warning if explicit else None, unverified)
+    if w == "off":
+        w = "none"
+    if w not in _LEVEL_ORDER:
+        return EffortPlan(options, None, {}, f"unknown reasoning effort {w!r} for {name} on {host}; not sent"
+                          if explicit else None, unverified)
+    if levels is None or w in levels:
+        chosen = w
+    else:
+        lower = [lv for lv in levels if lv in _LEVEL_ORDER and lv != "none"
+                 and _LEVEL_ORDER.index(lv) < _LEVEL_ORDER.index(w)]
+        if not lower:
+            return EffortPlan(options, None, {},
+                              f"reasoning effort {w!r} is not supported by {name} on {host} and no lower level is; not sent"
+                              if explicit else None, unverified)
+        chosen = max(lower, key=lambda lv: _LEVEL_ORDER.index(lv))
+    fields, applied, warning = fmt(chosen, host, slug, name)
+    if warning is None and chosen != w:
+        warning = f"reasoning effort {w!r} is not supported by {name} on {host}; sent {chosen!r} instead"
+    if warning is None and applied != chosen:
+        warning = f"reasoning effort {w!r} was sent as {applied!r} to {name} on {host}"
+    return EffortPlan(options, applied, fields, warning if explicit else None, unverified)
 
 
 def _mistral_id(raw: Any, mapping: dict[str, str]) -> str:
@@ -1054,7 +1253,11 @@ class Chat:
         if cfg.get("max_output_tokens"):
             key = "max_completion_tokens" if slug.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")) else "max_tokens"
             body[key] = int(cfg["max_output_tokens"])
-        body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
+        effort_plan = plan_effort(CHAT, host, cfg.get("model"), cfg.get("reasoning_effort"),
+                                  cfg.get("effort_levels"))
+        agent._effort_plan = effort_plan
+        if effort_plan.fields:
+            _merge_fields(body, effort_plan.fields)
         body.update(cfg.get("request_extra") or {})            # explicit user fields always win
         return body
 
@@ -1518,15 +1721,14 @@ class Anthropic:
             "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens, "system": agent.prompt, "messages": messages,
             "tools": self.tools(agent.tools), "cache_control": {"type": "ephemeral"},
         }
-        effort = str(cfg.get("reasoning_effort") or "medium")
-        if not old and effort in ("none", "off"):    # Claude has no "none" effort: thinking is turned off instead
-            params["thinking"] = {"type": "disabled"}
-        elif not old:
-            thinking: dict[str, Any] = {"type": "adaptive"}
-            if cfg.get("reasoning_summary"):
-                thinking["display"] = "summarized"
-            params["thinking"] = thinking
-            params["output_config"] = {"effort": effort}
+        host = (urllib.parse.urlparse(str(cfg.get("api_base") or self.api_base)).hostname or "").lower()
+        effort_plan = plan_effort(ANTHROPIC, host, model, cfg.get("reasoning_effort"), cfg.get("effort_levels"))
+        agent._effort_plan = effort_plan
+        if effort_plan.fields:
+            _merge_fields(params, effort_plan.fields)
+        if cfg.get("reasoning_summary") and isinstance(params.get("thinking"), dict) \
+                and params["thinking"].get("type") == "adaptive":
+            params["thinking"]["display"] = "summarized"
         if not cfg.get("parallel_tool_calls", True):
             params["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         return params
@@ -1701,8 +1903,12 @@ class Copilot(Chat):
                                   "modes, request_extra and max_output_tokens are not supported.")
         if self.bridge is None:
             self.bridge = copilot.Bridge()
+        host = (urllib.parse.urlparse(str(cfg.get("api_base") or self.api_base)).hostname or "").lower()
+        effort_plan = plan_effort(COPILOT, host, cfg.get("model"), cfg.get("reasoning_effort"),
+                                  cfg.get("effort_levels"))
+        agent._effort_plan = effort_plan
         body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
-                "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
+                "tools": agent.tools, "effort": effort_plan.sent}
         agent.sending(body, "items")
         agent._last_transport = "copilot-sdk"
         agent._resp = self.bridge
