@@ -421,6 +421,7 @@ def cmd_models(args: argparse.Namespace) -> int:
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
                 models = auth.list_models(key, base)
+                session.remember_efforts(base, models)      # the levels the service publishes for its own models
     except Exception as exc:  # noqa: BLE001  (a sign-in problem, the network, a service without a model list)
         _, message = connections.discovery_error(exc)
         print(message, file=sys.stderr)
@@ -1527,6 +1528,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
     return run_interactive(cwd, args, overrides)
+
+
+def main_web(argv: list[str] | None = None) -> int:
+    """`ultimate`: the web interface, which is how this tool is started."""
+    return main(["web", *(sys.argv[1:] if argv is None else argv)])
+
 
 if __name__ == "__main__":
     sys.exit(main())
