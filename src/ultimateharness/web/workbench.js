@@ -103,11 +103,14 @@
     return node;
   };
   const request = (name, data = {}, sid = view.session) => {
-    const query = new URLSearchParams({ ...(sid ? { session: sid } : {}), ...data });
-    return api(`/api/workbench/${name}?${query}`);
+    const query = { ...(sid ? { session: sid } : {}), ...data };
+    if (!sid && view.cwd && !("folder" in query)) query.folder = view.cwd;
+    return api(`/api/workbench/${name}?${new URLSearchParams(query)}`);
   };
   const post = async (name, data = {}, sid = view.session) => {
-    const result = await api(`/api/workbench/${name}`, { session: sid, ...data });
+    const body = { session: sid, ...data };
+    if (!sid && view.cwd && !("folder" in body)) body.folder = view.cwd;
+    const result = await api(`/api/workbench/${name}`, body);
     // Saving stays independent of the network, whichever editor submitted the connection.
     if (name === "connection" && result.check_required) checkConnection(result.id, sid, true);
     if (name === "connection" && data.operation === "delete") connectionChecks.delete(data.id);
@@ -253,7 +256,8 @@
     body.dataset.section = key;
     openDrawer("workbench", label(key), [iconButton("refresh", tr("Refresh", "刷新"), () => open(key), "refresh")],
       [body]);
-    if (["files", "git", "preview"].includes(key) && !sid) { explainFolder(body); return; }
+    if (["git", "preview"].includes(key) && !sid) { explainFolder(body); return; }
+    if (key === "files" && !sid && !view.cwd) { explainFolder(body); return; }
     body.append(text(tr("Loading…", "加载中…")));
     try {
       await panels[key](body, sid);
@@ -495,8 +499,11 @@
   }
   const panels = {
     async files(body, sid) {
-      // where the list was, per conversation: back from a file, or the tab opened again, it is there still
-      let { folder, root, order, mode } = filesAt.get(sid) || { folder: ".", root: "work", order: "name", mode: "all" };
+      // where the list was, per conversation (or per project before a conversation): back from a file, or the tab
+      // opened again, it is there still
+      const at = sid || view.cwd || "";
+      let { folder, root, order, mode } = filesAt.get(at) || { folder: ".", root: "work", order: "name", mode: "all" };
+      if (!sid) { root = "work"; mode = "all"; }
       const tree = el("div", "file-tree"), bread = el("div", "wb-breadcrumb");
       // the filter says what it is in the field itself, as a search field does
       const search = el("input", "wb-filter");
@@ -516,8 +523,17 @@
         if (f.directory) {
           popMenu(anchor, [f.name, ["Open", () => { folder = f.path; guard(load)(); }],
             ["Open in editor", () => editor(f.path, 1, sid)], "-", ["Copy path", () => copy(f.path, "path copied")]]);
+        } else if (!sid) {
+          popMenu(anchor, [f.name,
+            ["Preview", async () => { if (await ensureSession()) previewFile(view.session, f.path); }],
+            ["Open in editor", () => editor(f.path, 1, sid)],
+            ["Save as…", async () => { if (await ensureSession()) saveAs(f.path, view.session); }],
+            ["Feedback", () => feedback(f.path)],
+            "-",
+            ["Copy path", () => copy(f.path, "path copied")],
+          ]);
         } else {
-          const extra = [["Save as…", () => saveAs(f.path, sid)], ["Feedback", () => feedback(f.path)]];
+          const extra = [["Save as…", () => saveAs(f.path, sid || view.session)], ["Feedback", () => feedback(f.path)]];
           void fileMenu(anchor, sid, f.path, extra);
         }
       };
@@ -530,7 +546,9 @@
           const item = el("div", "file-row");
           const name = button("", async () => {
             select1(item);
-            if (f.directory) { folder = f.path; await load(); } else previewFile(sid, f.path);
+            if (f.directory) { folder = f.path; await load(); }
+            else if (sid) previewFile(sid, f.path);
+            else if (await ensureSession()) previewFile(view.session, f.path);
           }, f.directory ? "file-name folder" : "file-name");
           name.replaceChildren(el("span", "", f.name));
           // the same coloured mark a file has where a reply or a tab names it
@@ -554,9 +572,9 @@
         const data = await request("files", { root, path: folder }, sid);
         if (!active(body)) return;
         folder = data.folder;
-        filesAt.set(sid, { folder, root, order, mode });
+        filesAt.set(at, { folder, root, order, mode });
         items = data.items;
-        if (mode === "changed") {
+        if (mode === "changed" && sid) {
           const changes = await api(`/api/sessions/${sid}/changes`);
           const paths = new Set(changes.files.map((f) => pathKey(joinPath(data.root, f.path))));
           items = items.filter((f) => f.directory || paths.has(pathKey(f.path)));
@@ -605,20 +623,22 @@
         tr("Show", "显示"),
         [tick(root === "work" && mode === "all", tr("All files", "全部文件")), () => {
           root = "work"; mode = "all"; folder = "."; guard(load)(); }],
-        [tick(root === "work" && mode === "changed", tr("Changed files", "改动的文件")), () => {
-          root = "work"; mode = "changed"; folder = "."; guard(load)(); }],
-        [tick(root === "session", tr("Conversation data", "会话数据")), () => {
-          root = "session"; mode = "all"; folder = "."; guard(load)(); }],
+        ...(sid ? [
+          [tick(root === "work" && mode === "changed", tr("Changed files", "改动的文件")), () => {
+            root = "work"; mode = "changed"; folder = "."; guard(load)(); }],
+          [tick(root === "session", tr("Conversation data", "会话数据")), () => {
+            root = "session"; mode = "all"; folder = "."; guard(load)(); }],
+        ] : []),
         "-",
         tr("Sort by", "排序"),
-        [tick(order === "name", tr("Name", "名称")), () => { order = "name"; filesAt.set(sid, { folder, root, order,
+        [tick(order === "name", tr("Name", "名称")), () => { order = "name"; filesAt.set(at, { folder, root, order,
           mode }); render(); }],
         [tick(order === "modified", tr("Recently modified", "最近修改")), () => { order = "modified";
-          filesAt.set(sid, { folder, root, order, mode }); render(); }],
+          filesAt.set(at, { folder, root, order, mode }); render(); }],
         "-",
         [tr("Open working folder", "打开工作文件夹"), () => post("open-folder", {}, sid)],
         [tr("Open in editor", "在编辑器中打开"), () => editor(".", 1, sid)],
-        [tr("Move to project…", "迁移到项目…"), guard(promote)],
+        ...(sid ? [[tr("Move to project…", "迁移到项目…"), guard(promote)]] : []),
       ]));
       const bar = row(bread, tools);
       bar.classList.add("files-bar");

@@ -148,6 +148,37 @@ const cases = {
     assert.equal(b.visible()[0], "A");
     assert.equal(b.visible()[1].type, "hello");
   },
+  async startup_fresh_server() {
+    const b = browser();
+    b.context.location.hash = "";
+    const calls = [];
+    Object.assign(b.context, {
+      desktop: null,
+      document: {
+        querySelector(selector) {
+          return selector.includes("ultimateharness-server-instance") ? { content: "new-instance" } : null;
+        },
+        createDocumentFragment: () => ({ children: [], querySelectorAll: () => [] }),
+      },
+      localStorage: {
+        getItem(key) {
+          return key === "freehand.cwd" ? "/stale" : key === "freehand.serverInstance" ? "old-instance" : null;
+        },
+        setItem(key, value) { calls.push([key, value]); },
+      },
+      loadOverview: async (folder) => { calls.push(["loadOverview", folder]); },
+      withCwd: (path) => path,
+      setInterval() {},
+    });
+    const startup = vm.runInContext(app.slice(app.indexOf("(async function start()")), b.context);
+    await tick();
+    b.request("/api/settings").resolve({ values: {} });
+    await startup;
+    assert.deepEqual(calls.find(([key]) => key === "loadOverview"), ["loadOverview", undefined],
+      "a fresh server must open the folder it was launched in, not the browser's remembered folder");
+    assert.deepEqual(calls.find(([key]) => key === "freehand.serverInstance"),
+      ["freehand.serverInstance", "new-instance"]);
+  },
   async startup_menu() {
     const b = browser();
     b.context.location.hash = "";

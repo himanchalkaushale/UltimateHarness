@@ -1402,6 +1402,10 @@ async function fileAction(sid, path, action) {
 
 async function fileMenu(anchor, sid, path, extra = []) {
   try {
+    if (!sid) {
+      if (!(await ensureSession())) return;
+      sid = view.session;
+    }
     const info = await api(`/api/sessions/${sid}/file-info?path=${encodeURIComponent(path)}`);
     if (view.session !== sid || !anchor.isConnected) return;
     popMenu(anchor, [
@@ -7473,11 +7477,17 @@ window.addEventListener("hashchange", () => {
   const initialLoad = sessionLoad;
   const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
   try {
+    // A new server process starts in the folder the command was run from. The browser's remembered folder belongs
+    // to the server it was remembered on, so a fresh process opens its launch folder instead of that stale choice.
+    const pageInstance = document.querySelector('meta[name="ultimateharness-server-instance"]')?.content || "";
+    const knownInstance = (() => { try { return localStorage.getItem("freehand.serverInstance") || ""; } catch { return ""; } })();
+    const freshServer = Boolean(pageInstance && pageInstance !== knownInstance);
     // the folder last looked at (a server kept in the background was started in some other one)
     const last = (() => { try { return localStorage.getItem("freehand.cwd"); } catch { return null; } })();
     const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;
-    const folder = last === "null" ? null : last || saved;
+    const folder = freshServer && !desktop ? undefined : last === "null" ? null : last || saved;
     await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
+    try { if (pageInstance) localStorage.setItem("freehand.serverInstance", pageInstance); } catch { /* not kept */ }
     if (sessionLoad !== initialLoad || view.session) {
       // Navigation may still be loading; startup must not cancel the person's selection.
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);

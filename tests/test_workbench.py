@@ -67,6 +67,16 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
     assert json.loads(get(client, "state")[1]["freehand.drafts"]) == {"b": "second"}
 
 
+def test_files_list_launch_folder_before_a_session(client):
+    (client.hub.cwd / "hello.txt").write_text("hi", encoding="utf-8")
+    status, data = get(client, "files")
+    assert status == 200 and data["root"] == str(client.hub.cwd)
+    assert [f["name"] for f in data["items"]] == ["hello.txt"]
+    assert get(client, "files", folder=str(client.hub.cwd))[0] == 200
+    assert get(client, "files", root="session")[0] == 409
+    assert get(client, "files", folder=str(client.hub.cwd.parent))[0] == 404
+
+
 def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path):
     sid = create(client, True)
     cwd = client.hub.controller(sid).cwd
