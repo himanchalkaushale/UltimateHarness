@@ -424,7 +424,7 @@ class Workbench:
         if data.get("session"):
             c, cwd = self.context(data)
             return c, cwd, session.project_path(session.info(c.dir))
-        raw = data.get("folder")
+        raw = data.get("folder") or str(self.hub.cwd)
         require(isinstance(raw, str) and raw, "Choose a project first.", 409)
         folder = Path(raw).expanduser().resolve()
         listed = {str(Path(p["path"]).resolve()) for p in self.hub.projects(self.hub.cwd, limit=10**6)}
@@ -533,9 +533,14 @@ class Workbench:
                 return {"items": scripts(project), "project": project}
             from ultimateharness import gitflow
             return gitflow.summary(cwd, pr=data.get("pr") != "0")
-        c, cwd = self.context(data)
         if action == "files":
-            base = c.dir if data.get("root") == "session" else cwd
+            if data.get("session"):
+                c, cwd = self.context(data)
+                base = c.dir if data.get("root") == "session" else cwd
+            else:
+                require(data.get("root") != "session", "Open a conversation to see its files.", 409)
+                _, cwd, _ = self.place(data)
+                base = cwd
             folder = inside(base, data.get("path") or ".")
             require(folder.is_dir(), "Select a directory.")
             rows = []
@@ -551,6 +556,7 @@ class Workbench:
                 except OSError:
                     pass
             return {"root": str(base), "folder": str(folder), "items": rows, "cut": len(rows) == 2000}
+        c, cwd = self.context(data)
         if action == "git":
             try:
                 return git_status(cwd)
@@ -726,6 +732,28 @@ class Workbench:
             _, _, project = self.place(data)
             require(project, "Project scripts belong to a project; this conversation has none.", 409)
             return {"items": save_scripts(project, data.get("items"))}
+        if action in ("open-folder", "editor"):
+            _, cwd, _ = self.place(data)
+            if action == "open-folder":
+                if osutil.WINDOWS:
+                    try:
+                        os.startfile(str(cwd))
+                    except OSError:
+                        raise WorkbenchError("Windows could not open this folder. Use Copy path instead.", 409) from None
+                else:
+                    run(cwd, ["/usr/bin/open" if sys.platform == "darwin" else "xdg-open", str(cwd)])
+                return {"ok": True}
+            editor = data.get("editor") or "code"
+            require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
+            target = inside(cwd, data.get("path") or ".")
+            line = int(data.get("line") or 1)
+            args: list[str] | str = [editor, str(target)]
+            if osutil.WINDOWS:
+                args = windows_editor_command(editor, target, line if target.is_file() else None)
+            elif target.is_file() and editor != "zed":
+                args = [editor, "--goto", f"{target}:{max(1, line)}"]
+            run(cwd, args)
+            return {"ok": True}
         c, cwd = self.context(data)
         if action == "terminal":
             operation = data.get("action")
@@ -753,27 +781,6 @@ class Workbench:
                 self.terminals.pop(term.id)
             else:
                 raise WorkbenchError("Unknown terminal operation.")
-            return {"ok": True}
-        if action == "open-folder":
-            if osutil.WINDOWS:
-                try:
-                    os.startfile(str(cwd))
-                except OSError:
-                    raise WorkbenchError("Windows could not open this folder. Use Copy path instead.", 409) from None
-            else:
-                run(cwd, ["/usr/bin/open" if sys.platform == "darwin" else "xdg-open", str(cwd)])
-            return {"ok": True}
-        if action == "editor":
-            editor = data.get("editor") or "code"
-            require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
-            target = inside(cwd, data.get("path") or ".")
-            line = int(data.get("line") or 1)
-            args: list[str] | str = [editor, str(target)]
-            if osutil.WINDOWS:
-                args = windows_editor_command(editor, target, line if target.is_file() else None)
-            elif target.is_file() and editor != "zed":
-                args = [editor, "--goto", f"{target}:{max(1, line)}"]
-            run(cwd, args)
             return {"ok": True}
         if action in ("save-as", "promote"):
             self.idle_folder(cwd)
